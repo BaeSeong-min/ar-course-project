@@ -36,10 +36,15 @@ class EyeTracker(
 
     private val appContext = context.applicationContext
     private var landmarker: FaceLandmarker? = null
-    private var frontFocalPx: Float = 0f
+    /** 전면 카메라 실제 초점거리(mm)와 센서 긴 변/짧은 변 길이(mm). 프레임 크기에 맞춰 px 초점거리를 계산합니다. */
+    private var focalMm = 0f
+    private var sensorLongMm = 0f
+    private var sensorShortMm = 0f
 
-    fun setFrontIntrinsics(focalLengthPx: Float) {
-        frontFocalPx = focalLengthPx
+    fun setFrontIntrinsics(focalLengthMm: Float, sensorWidthMm: Float, sensorHeightMm: Float) {
+        focalMm = focalLengthMm
+        sensorLongMm = maxOf(sensorWidthMm, sensorHeightMm)
+        sensorShortMm = minOf(sensorWidthMm, sensorHeightMm)
     }
 
     fun start(modelAssetPath: String = "face_landmarker.task") {
@@ -61,9 +66,15 @@ class EyeTracker(
     }
 
     /** 전면 카메라 ImageAnalysis 프레임마다 호출하세요. */
-    fun analyze(bitmap: Bitmap, timestampMs: Long) {
+    fun analyze(bitmap: Bitmap, rotationDegrees: Int, timestampMs: Long) {
         val lm = landmarker ?: return
-        val mpImage = BitmapImageBuilder(bitmap).build()
+        // 센서 원본 버퍼는 회전되어 있으므로, 화면 기준 '똑바로 선' 방향으로 돌려서 넣어야
+        // 눈의 x/y 축이 디스플레이 좌표계와 일치합니다.
+        val upright = if (rotationDegrees != 0) {
+            val m = android.graphics.Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true)
+        } else bitmap
+        val mpImage = BitmapImageBuilder(upright).build()
         lm.detectAsync(mpImage, timestampMs)
     }
 
@@ -85,7 +96,12 @@ class EyeTracker(
         val rightY = landmarks[RIGHT_IRIS_CENTER].y() * imgH
 
         val ipdPx = hypot((leftX - rightX).toDouble(), (leftY - rightY).toDouble()).toFloat()
-        if (ipdPx <= 1f || frontFocalPx <= 0f) return
+        if (ipdPx <= 1f || focalMm <= 0f || sensorLongMm <= 0f) return
+
+        // 실제 프레임(회전 적용 후) 가로 해상도 기준으로 px 초점거리 계산.
+        // 가로가 긴 프레임이면 센서 긴 변, 세로가 긴 프레임이면 짧은 변이 가로에 대응.
+        val sensorHorizMm = if (imgW >= imgH) sensorLongMm else sensorShortMm
+        val frontFocalPx = focalMm * imgW / sensorHorizMm
 
         // 거리 추정: Z = f * 실제IPD / 영상속IPD(픽셀)
         val z = frontFocalPx * realIpdM / ipdPx

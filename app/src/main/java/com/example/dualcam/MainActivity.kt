@@ -62,6 +62,9 @@ class MainActivity : AppCompatActivity() {
     private var reprojection: ReprojectionMath? = null
     private var eyeTracker: EyeTracker? = null
     private var backTextureView: TextureView? = null
+    /** PreviewView가 TextureView에 설정한 회전/보정 행렬 (워프는 이 위에 합성) */
+    private var previewBaseTransform = Matrix()
+    private var lastAppliedTransform: Matrix? = null
     private var currentEye: EyePosition = EyePosition(0f, 0f, DeviceConfig.backgroundDistanceM)
 
     // ---- 테스트 모드 (얼굴 추적 없이 수동으로 눈 위치 지정) ----
@@ -311,7 +314,7 @@ class MainActivity : AppCompatActivity() {
                 analysis.setAnalyzer(ContextCompat.getMainExecutor(this)) { imageProxy ->
                     val bmp = imageProxy.toBitmap()
                     if (bmp != null) {
-                        eyeTracker?.analyze(bmp, System.currentTimeMillis())
+                        eyeTracker?.analyze(bmp, imageProxy.imageInfo.rotationDegrees, System.currentTimeMillis())
                     }
                     imageProxy.close()
                 }
@@ -341,16 +344,19 @@ class MainActivity : AppCompatActivity() {
                     DeviceConfig.displayWidthM, DeviceConfig.displayHeightM,
                     DeviceConfig.backgroundDistanceM, CameraFov(hFov, vFov),
                     DeviceConfig.backCamOffsetXM, DeviceConfig.backCamOffsetYM,
-                    previewAspect = if (backPreview.height > 0) backPreview.width.toFloat() / backPreview.height else 0f
+                    previewAspect = if (backPreview.height > 0) backPreview.width.toFloat() / backPreview.height else 0f,
+                    windowRectM = computePreviewWindowRectM()
                 )
 
                 if (!testMode) {
                     val frontChar = Camera2CameraInfo.extractCameraCharacteristics(
                         provider.availableCameraInfos.first { lensFacing(it) == CameraCharacteristics.LENS_FACING_FRONT }
                     )
-                    // 전면 이미지 가로 해상도를 모를 때는 대략 640으로 가정 [확인 필요: 실제 analysis 해상도로 교체]
-                    val focalPx = getFocalLengthPx(frontChar, assumedImageWidthPx = 640)
-                    eyeTracker?.setFrontIntrinsics(focalPx)
+                    val sensor = frontChar.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                    val focal = frontChar.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+                    if (sensor != null && focal != null) {
+                        eyeTracker?.setFrontIntrinsics(focal, sensor.width, sensor.height)
+                    }
                 }
 
                 // 후면 PreviewView(COMPATIBLE) 내부의 TextureView를 찾아 워프 적용에 사용
@@ -407,7 +413,7 @@ class MainActivity : AppCompatActivity() {
             frontCamOffsetYM = DeviceConfig.frontCamOffsetYM,
             realIpdM = DeviceConfig.ipdM
         ) { eye ->
-            currentEye = eye
+            currentEye = smoothEye(eye)
             runOnUiThread {
                 liveDistanceText.text = "현재 추정 거리: %.1f cm (목표: %.1f cm)".format(
                     eye.z * 100f, currentTrial()?.distanceCm ?: 0f
@@ -427,12 +433,59 @@ class MainActivity : AppCompatActivity() {
 
     // 워프를 매 프레임 다시 그릴 필요는 없고, 추적값이 바뀔 때마다 갱신합니다.
     private fun startWarpLoop() {
-        window.decorView.postDelayed(object : Runnable {
+        // 화면 갱신 주기(vsync)마다 워프 갱신. 10Hz 고정이면 머리를 움직일 때 배경이 계단식으로 끊겨 보임
+        window.decorView.postOnAnimation(object : Runnable {
             override fun run() {
                 applyWarp()
-                window.decorView.postDelayed(this, 100) // 10Hz로 갱신
+                window.decorView.postOnAnimation(this)
             }
-        }, 100)
+        })
+    }
+
+    /**
+     * 눈 위치 지수 평활(EMA). 배경까지 거리 / 눈 거리 비율(t)만큼 눈 추정 잡음이 증폭되므로
+     * (1.5m / 0.4m 면 약 4.7배) 랜드마크 떨림이 그대로 배경 떨림으로 보입니다.
+     * alpha가 클수록 반응이 빠르고 떨림이 큼.
+     */
+    private var smoothedEye: EyePosition? = null
+    private fun smoothEye(raw: EyePosition, alpha: Float = 0.35f): EyePosition {
+        val prev = smoothedEye
+        val next = if (prev == null) raw else EyePosition(
+            prev.x + alpha * (raw.x - prev.x),
+            prev.y + alpha * (raw.y - prev.y),
+            prev.z + alpha * (raw.z - prev.z)
+        )
+        smoothedEye = next
+        return next
+    }
+
+    /**
+     * 후면 프리뷰 뷰가 물리 디스플레이에서 차지하는 실제 영역(m)을 계산합니다.
+     * 상태바/내비게이션바/컷아웃 때문에 뷰가 화면 전체가 아니거나 중심이 어긋나면,
+     * 화면 전체를 창으로 가정한 계산은 배경이 밀리거나 크기가 안 맞게 됩니다.
+     */
+    private fun computePreviewWindowRectM(): FloatArray? {
+        val real = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(real)
+        val dispW = maxOf(real.widthPixels, real.heightPixels).toFloat() // 가로 고정
+        val dispH = minOf(real.widthPixels, real.heightPixels).toFloat()
+        if (backPreview.width <= 0 || dispW <= 0f) return null
+
+        val loc = IntArray(2)
+        backPreview.getLocationOnScreen(loc)
+        val mPerPxX = DeviceConfig.displayWidthM / dispW
+        val mPerPxY = DeviceConfig.displayHeightM / dispH
+        android.util.Log.i("DualCam",
+            "display px=${dispW}x$dispH aspect=${dispW / dispH} / config aspect=" +
+            "${DeviceConfig.displayWidthM / DeviceConfig.displayHeightM}, " +
+            "preview px=(${loc[0]},${loc[1]}) ${backPreview.width}x${backPreview.height}")
+
+        val left = (loc[0] - dispW / 2f) * mPerPxX
+        val right = (loc[0] + backPreview.width - dispW / 2f) * mPerPxX
+        val top = (dispH / 2f - loc[1]) * mPerPxY
+        val bottom = (dispH / 2f - (loc[1] + backPreview.height)) * mPerPxY
+        return floatArrayOf(left, top, right, bottom)
     }
 
     private fun applyWarp() {
@@ -447,22 +500,47 @@ class MainActivity : AppCompatActivity() {
             ipdM = DeviceConfig.ipdM
         )
 
-        val quadNorm = repro.computeSourceQuadNormalized(refPoint)
-        val w = tv.width.toFloat()
-        val h = tv.height.toFloat()
-        if (w <= 0f || h <= 0f) return
+        if (tv.width <= 0 || tv.height <= 0) return
 
+        // PreviewView(COMPATIBLE)는 TextureView에 scale/translate/rotation 속성으로 FILL_CENTER
+        // 크롭을 적용합니다. 따라서 "화면에 실제로 보이는 영역"은 TextureView 로컬 좌표에서
+        // PreviewView 사각형을 역변환한 사각형(visible)입니다. 눈 위치 기반 소스 영역은
+        // 이 보이는 영역(= 크롭 반영된 FOV) 기준 정규화 좌표이므로 visible 안으로 매핑합니다.
+        val inv = Matrix()
+        if (!tv.matrix.invert(inv)) return
+        val pvW = backPreview.width.toFloat()
+        val pvH = backPreview.height.toFloat()
+        val vis = floatArrayOf(0f, 0f, pvW, 0f, pvW, pvH, 0f, pvH) // 좌상, 우상, 우하, 좌하
+        for (i in 0 until 4) { vis[i * 2] -= tv.left; vis[i * 2 + 1] -= tv.top }
+        inv.mapPoints(vis)
+
+        val quadNorm = repro.computeSourceQuadNormalized(refPoint)
+        val tlx = vis[0]; val tly = vis[1]
+        val rx = vis[2] - vis[0]; val ry = vis[3] - vis[1]   // 우측 방향 벡터
+        val dx = vis[6] - vis[0]; val dy = vis[7] - vis[1]   // 아래쪽 방향 벡터
         val src = FloatArray(8)
         for (i in 0 until 4) {
-            src[i * 2] = quadNorm[i * 2] * w
-            src[i * 2 + 1] = quadNorm[i * 2 + 1] * h
+            val u = quadNorm[i * 2]
+            val v = quadNorm[i * 2 + 1]
+            src[i * 2] = tlx + u * rx + v * dx
+            src[i * 2 + 1] = tly + u * ry + v * dy
         }
-        // dst: TextureView 전체 사각형 (좌상, 우상, 우하, 좌하)
-        val dst = floatArrayOf(0f, 0f, w, 0f, w, h, 0f, h)
 
-        val matrix = Matrix()
-        matrix.setPolyToPoly(src, 0, dst, 0, 4)
-        tv.setTransform(matrix)
+        val warp = Matrix()
+        if (!warp.setPolyToPoly(src, 0, vis, 0, 4)) return
+
+        // PreviewView는 회전 보정(가로 모드에서 90° 등)을 TextureView.setTransform 행렬로 적용합니다.
+        // 이를 덮어쓰면 영상이 돌아가 보이므로, PreviewView가 설정한 보정 행렬을 base로 보존하고
+        // 그 뒤에 워프를 합성합니다. 현재 행렬이 우리가 마지막에 넣은 것과 다르면
+        // PreviewView가 다시 설정한 것이므로 base를 갱신합니다.
+        val current = tv.getTransform(null)
+        if (lastAppliedTransform == null || current != lastAppliedTransform) {
+            previewBaseTransform = Matrix(current)
+        }
+        val combined = Matrix(previewBaseTransform)
+        combined.postConcat(warp)
+        tv.setTransform(combined)
+        lastAppliedTransform = tv.getTransform(null)
     }
 
     // ======================================================================

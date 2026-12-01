@@ -29,7 +29,12 @@ class ReprojectionMath(
     private val backCamOffsetXM: Float = 0f,
     private val backCamOffsetYM: Float = 0f,
     /** 후면 프리뷰 뷰의 가로/세로 비율. PreviewView가 FILL_CENTER로 크롭하는 만큼 FOV를 보정. 0이면 보정 안 함 */
-    private val previewAspect: Float = 0f
+    private val previewAspect: Float = 0f,
+    /**
+     * 영상이 실제로 표시되는 창(뷰)의 물리 위치. 디스플레이 중심 기준 m, 오른쪽/위 +.
+     * [left, top, right, bottom]. null이면 화면 전체(±W/2, ±H/2)로 가정.
+     */
+    private val windowRectM: FloatArray? = null
 ) {
 
     /**
@@ -59,10 +64,10 @@ class ReprojectionMath(
      * 반환 순서: 좌상, 우상, 우하, 좌하 (Matrix.setPolyToPoly 호출 순서와 맞춤)
      */
     fun computeSourceQuadNormalized(eye: EyePosition): FloatArray {
-        val hw = displayWidthM / 2f
-        val hh = displayHeightM / 2f
+        val (l, t0, r, b) = windowRectM?.toList()
+            ?: listOf(-displayWidthM / 2f, displayHeightM / 2f, displayWidthM / 2f, -displayHeightM / 2f)
         val corners = listOf(
-            -hw to hh, hw to hh, hw to -hh, -hw to -hh
+            l to t0, r to t0, r to b, l to b
         )
 
         val ez = eye.z.coerceAtLeast(0.05f) // 0 나눗셈 방지
