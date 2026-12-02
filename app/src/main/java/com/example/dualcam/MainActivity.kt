@@ -292,7 +292,10 @@ class MainActivity : AppCompatActivity() {
             // PreviewView는 화면 회전을 스스로 처리하므로 Preview에는 setTargetRotation을
             // 따로 주지 않습니다(중복 적용되면 오히려 90도 더 돌아가 보입니다).
             // ImageAnalysis는 자동으로 돌아가지 않는 원본 버퍼라서 여기에만 지정합니다.
-            val rotation = backPreview.display?.rotation ?: android.view.Surface.ROTATION_0
+            // 뷰가 아직 화면에 붙지 않았으면 backPreview.display가 null → ROTATION_0(세로)로 처리되어
+            // 눈 좌표 축이 90° 틀어집니다. Activity 창의 디스플레이에서 직접 읽습니다(가로 고정이면 90).
+            @Suppress("DEPRECATION")
+            val rotation = windowManager.defaultDisplay.rotation
 
             // 후면: 프리뷰만
             val backPreviewUseCase = Preview.Builder().build().also {
